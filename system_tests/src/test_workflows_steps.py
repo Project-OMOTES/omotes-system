@@ -11,11 +11,15 @@ from pathlib import Path
 from pprint import pformat
 from typing import Any
 
+import esdl
 import httpx
+import psycopg
+import psycopg.sql
 import xmltodict
 from deepdiff import DeepDiff
 from esdl.esdl_handler import EnergySystemHandler
 from omotes_sdk.job_status import JobStatus
+from psycopg.types.json import Jsonb
 
 from influxdb import InfluxDBClient
 
@@ -30,6 +34,14 @@ INFLUXDB_CONFIG = {
     "port": int(os.environ.get("INFLUXDB_PORT", "8196")),
     "username": os.environ.get("INFLUXDB_ADMIN_USER", "root"),
     "password": os.environ.get("INFLUXDB_ADMIN_PASSWORD", "9012"),
+}
+
+POSTGRES_CONFIG: dict[str, Any] = {
+    "host": os.environ.get("POSTGRES_HOST", "localhost"),
+    "port": int(os.environ.get("POSTGRES_PORT", "6432")),
+    "user": os.environ.get("POSTGRES_TIMESERIES_RO_USER_NAME", "omotes_timeseries_ro"),
+    "password": os.environ.get("POSTGRES_TIMESERIES_RO_USER_PASSWORD", "somepass5"),
+    "dbname": os.environ.get("PG_DB_TIMESERIES", "omotes_timeseries"),
 }
 
 TERMINAL_JOB_STATUSES = {
@@ -221,6 +233,35 @@ def assert_influxdb_database_existence(output_esdl: str | None, should_exist: bo
     assert db_exists is should_exist
 
 
+# A DataTableProfile filter reads: "assetId"='<id>' AND "portId"='<id>'. pyESDL (26.10.4) parses these
+# pairs into the jsonb column "tags" of the profile's table, both when writing and when loading a profile.
+PROFILE_FILTER_PATTERN = re.compile(r"""^"(\w+)"='([^']*)'(?: AND "(\w+)"='([^']*)')*$""")
+PROFILE_FILTER_CONDITION = re.compile(r""""(\w+)"='([^']*)'""")
+
+
+def assert_postgres_timeseries_existence(output_esdl: str | None) -> None:
+    """Assert that every DataTableProfile of the output ESDL points at stored, non-null values in PostgreSQL."""
+    assert output_esdl is not None, "No output ESDL was returned for the job."
+    output_esh = EnergySystemHandler()
+    output_esh.load_from_string(output_esdl)
+    profiles = list(output_esh.get_all_instances_of_type(esdl.DataTableProfile))
+    assert profiles, "The output ESDL does not reference any DataTableProfile."
+
+    with psycopg.connect(**POSTGRES_CONFIG) as connection:
+        for profile in profiles:
+            assert PROFILE_FILTER_PATTERN.match(profile.filter), f"Unexpected profile filter: {profile.filter}"
+            tags = dict(PROFILE_FILTER_CONDITION.findall(profile.filter))
+            query = psycopg.sql.SQL("SELECT count(*) FROM {}.{} WHERE tags @> %s AND {} IS NOT NULL").format(
+                psycopg.sql.Identifier(profile.schema),
+                psycopg.sql.Identifier(profile.tableName),
+                psycopg.sql.Identifier(profile.columnName),
+            )
+            row = connection.execute(query, (Jsonb(tags),)).fetchone()
+            assert row is not None and row[0] > 0, (
+                f"No values for {profile.columnName} in {profile.schema}.{profile.tableName} where {profile.filter}."
+            )
+
+
 class TestWorkflows(unittest.IsolatedAsyncioTestCase):
     def expect_a_result(
         self,
@@ -310,7 +351,7 @@ class TestWorkflows(unittest.IsolatedAsyncioTestCase):
         self.compare_esdl(expected_esdl, run_result.output_esdl, exclude_paths=EXCLUDE_KPI_PATHS)
 
         # assert time series data created
-        assert_influxdb_database_existence(run_result.output_esdl, True)
+        assert_postgres_timeseries_existence(run_result.output_esdl)
 
     @unittest.skip("TODO: reinstate after fix in simulator-worker")
     async def test__simulator__ates_run(self) -> None:
